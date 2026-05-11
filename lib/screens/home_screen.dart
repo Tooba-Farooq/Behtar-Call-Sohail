@@ -3,6 +3,9 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:image_picker/image_picker.dart';
 import '../theme/app_theme.dart';
+import '../services/api_service.dart';
+import 'package:uuid/uuid.dart'; 
+import '../services/chat_storage_service.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -17,6 +20,12 @@ class _HomeScreenState extends State<HomeScreen> {
   final List<Map<String, dynamic>> _messages = [];
   bool _isLoading = false;
   String? _attachedFileName;
+  String? _sessionDocument;
+
+  String _currentChatId = const Uuid().v4();  // unique ID for current chat
+  Map<String, dynamic> _allChats = {};         // all saved chats for drawer
+
+
 
   // More relatable, Pakistan-specific example questions
   static const List<String> _exampleQuestions = [
@@ -26,49 +35,81 @@ class _HomeScreenState extends State<HomeScreen> {
   ];
 
   @override
+  void initState() {
+    super.initState();
+    _loadChats();
+  }
+
+  Future<void> _loadChats() async {
+    final chats = await ChatStorageService.loadAllChats();
+    setState(() => _allChats = chats);
+  }
+
+  String _formatTime(String iso) {
+  final dt = DateTime.parse(iso).toLocal();
+  final now = DateTime.now();
+  if (dt.day == now.day) {
+    return 'Today ${dt.hour}:${dt.minute.toString().padLeft(2, '0')}';
+  }
+  return '${dt.day}/${dt.month}/${dt.year}';
+}
+
+  @override
   void dispose() {
     _controller.dispose();
     _scrollController.dispose();
     super.dispose();
   }
 
-  void _sendMessage(String text) {
-    if (text.trim().isEmpty) return;
+  void _sendMessage(String text) async {
+  if (text.trim().isEmpty) return;
+
+  final fileName = _attachedFileName;
+  setState(() {
+    _messages.add({'role': 'user', 'text': text.trim(), 'fileName': fileName});
+    _attachedFileName = null;
+    _isLoading = true;
+  });
+  
+  _controller.clear();
+  _scrollToBottom();
+
+  try {
+    final data = await ApiService.ask(text.trim(), sessionDocument: _sessionDocument);
+    if (!mounted) return;
+
+    final citations = (data['citations'] as List).map((c) => {
+      'label': '${c['law_name']} § ${c['section_number']}',
+      'statuteText': c['excerpt'],
+      'expanded': false,
+    }).toList();
+
     setState(() {
       _messages.add({
-        'role': 'user',
-        'text': text.trim(),
-        'fileName': _attachedFileName,
+        'role': 'assistant',
+        'text': data['answer'] as String,
+        'citations': citations,
       });
-      _attachedFileName = null;
-      _isLoading = true;
+      _isLoading = false;
     });
-    _controller.clear();
-    _scrollToBottom();
-
-    // Simulate response — replace with real API call
-    Future.delayed(const Duration(seconds: 2), () {
-      if (!mounted) return;
-      setState(() {
-        _messages.add({
-          'role': 'assistant',
-          'text':
-              'This is a placeholder response. The AI backend will be connected in the next step.',
-          'citations': [
-            {
-              'label': 'Section 17 — Payment of wages',
-              'statuteText':
-                  'Example statute text goes here. Replace this with the actual section text returned by your backend when citations are enabled.',
-              'expanded': false,
-            },
-          ],
-        });
-        _isLoading = false;
-      });
-      _scrollToBottom();
-    });
+    final title = _messages.first['text'].toString().substring(0, _messages.first['text'].toString().length.clamp(0, 40));
+    await ChatStorageService.saveChat(_currentChatId, title, _messages);
+    await _loadChats();
+  } catch (e) {
+    if (mounted) _showError(
+      e is ApiException ? e.message : 'Something went wrong. Please try again.',
+    );
   }
 
+  _scrollToBottom();
+}
+
+void _showError(String msg) {
+  setState(() => _isLoading = false);
+  ScaffoldMessenger.of(context).showSnackBar(
+    SnackBar(content: Text(msg), backgroundColor: Colors.red.shade700),
+  );
+}
   void _scrollToBottom() {
     Future.delayed(const Duration(milliseconds: 100), () {
       if (_scrollController.hasClients) {
@@ -204,16 +245,22 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _pickFile() async {
-    final result = await FilePicker.platform.pickFiles(
-      type: FileType.custom,
-      allowedExtensions: ['pdf', 'doc', 'docx'],
-    );
-    if (result != null) {
-      setState(() {
-        _attachedFileName = result.files.single.name;
-      });
-    }
+  final result = await FilePicker.platform.pickFiles(
+    type: FileType.custom,
+    allowedExtensions: ['pdf'],
+    withData: true,
+  );
+  if (result == null) return;
+
+  final file = result.files.single;
+  setState(() => _attachedFileName = file.name);
+
+  try {
+    _sessionDocument = await ApiService.uploadPdf(file.bytes!, file.name);
+  } catch (e) {
+    if (mounted) _showError('Upload failed. Please try again.');
   }
+}
 
   Future<void> _pickFromCamera() async {
     final picker = ImagePicker();
@@ -227,101 +274,214 @@ class _HomeScreenState extends State<HomeScreen> {
 
   // ── Drawer (chat history) ────────────────────────────────────────────────
   Widget _buildDrawer() {
-    return Drawer(
-      backgroundColor: Colors.white,
-      child: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
-              child: Row(
-                children: [
-                  Container(
-                    padding: const EdgeInsets.all(8),
-                    decoration: BoxDecoration(
-                      color: AppTheme.primary.withValues(alpha: 0.08),
-                      borderRadius: BorderRadius.circular(10),
+  return Drawer(
+    backgroundColor: Colors.white,
+    child: SafeArea(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 20, 20, 12),
+            child: Row(
+              children: [
+                Container(
+                  padding: const EdgeInsets.all(8),
+                  decoration: BoxDecoration(
+                    color: AppTheme.primary.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: const Icon(Icons.gavel_rounded,
+                      color: AppTheme.primary, size: 22),
+                ),
+                const SizedBox(width: 12),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      'QanoonAI',
+                      style: GoogleFonts.inter(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: AppTheme.textPrimary,
+                      ),
                     ),
-                    child: const Icon(Icons.gavel_rounded,
-                        color: AppTheme.primary, size: 22),
-                  ),
-                  const SizedBox(width: 12),
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        'QanoonAI',
-                        style: GoogleFonts.inter(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: AppTheme.textPrimary,
-                        ),
+                    Text(
+                      'Labour Law Assistant',
+                      style: GoogleFonts.inter(
+                        fontSize: 11,
+                        color: AppTheme.textSecondary,
                       ),
-                      Text(
-                        'Labour Law Assistant',
-                        style: GoogleFonts.inter(
-                          fontSize: 11,
-                          color: AppTheme.textSecondary,
-                        ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
+            child: Text(
+              'Recent Chats',
+              style: GoogleFonts.inter(
+                fontSize: 11,
+                fontWeight: FontWeight.w600,
+                color: AppTheme.textSecondary,
+                letterSpacing: 0.6,
+              ),
+            ),
+          ),
+          Expanded(
+            child: _allChats.isEmpty
+                ? Padding(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                    child: Text(
+                      'No previous chats yet.\nStart asking a question!',
+                      style: GoogleFonts.inter(
+                        fontSize: 13,
+                        color: AppTheme.textSecondary,
+                        height: 1.6,
                       ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            const Divider(height: 1),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(20, 16, 20, 8),
-              child: Text(
-                'Recent Chats',
-                style: GoogleFonts.inter(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w600,
-                  color: AppTheme.textSecondary,
-                  letterSpacing: 0.6,
-                ),
-              ),
-            ),
-            // Empty state for now
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
-              child: Text(
-                'No previous chats yet.\nStart asking a question!',
-                style: GoogleFonts.inter(
-                  fontSize: 13,
-                  color: AppTheme.textSecondary,
-                  height: 1.6,
-                ),
-              ),
-            ),
-            const Spacer(),
-            const Divider(height: 1),
-            ListTile(
-              leading: const Icon(Icons.add_circle_outline_rounded,
-                  color: AppTheme.primary),
-              title: Text(
-                'New Chat',
-                style: GoogleFonts.inter(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: AppTheme.primary,
-                ),
-              ),
-              onTap: () {
-                Navigator.pop(context);
-                setState(() {
-                  _messages.clear();
-                  _attachedFileName = null;
-                });
-              },
-            ),
-          ],
-        ),
-      ),
-    );
-  }
+                    ),
+                  )
+                : ListView(
+                    children: (_allChats.values.toList()
+                          ..sort((a, b) => (b['timestamp'] as String)
+                              .compareTo(a['timestamp'] as String)))
+                        .map((chat) => ListTile(
+                              leading: const Icon(
+                                  Icons.chat_bubble_outline_rounded,
+                                  color: AppTheme.primary,
+                                  size: 18),
+                              title: Text(
+                                chat['title'] ?? 'Chat',
+                                style: GoogleFonts.inter(
+                                  fontSize: 13,
+                                  color: AppTheme.textPrimary,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              subtitle: Text(
+                                _formatTime(chat['timestamp']),
+                                style: GoogleFonts.inter(
+                                  fontSize: 11,
+                                  color: AppTheme.textSecondary,
+                                ),
+                              ),
 
+                              // ── FIX 2 + 3: clear session doc & deep-copy citations ──
+                              onTap: () {
+                                Navigator.pop(context);
+                                setState(() {
+                                  _currentChatId = chat['id'];
+                                  _sessionDocument = null; // FIX 2
+                                  _attachedFileName = null;
+                                  _messages.clear();
+                                  _messages.addAll(
+                                    (chat['messages'] as List).map((m) {
+                                      // FIX 3: deep copy so citations are mutable
+                                      final msg = Map<String, dynamic>.from(m as Map);
+                                      if (msg['citations'] is List) {
+                                        msg['citations'] =
+                                            (msg['citations'] as List)
+                                                .map((c) =>
+                                                    Map<String, dynamic>.from(
+                                                        c as Map))
+                                                .toList();
+                                      }
+                                      return msg;
+                                    }).toList(),
+                                  );
+                                });
+                              },
+
+                              // ── Delete with confirmation dialog ──
+                              onLongPress: () async {
+                                final confirm = await showDialog<bool>(
+                                  context: context,
+                                  builder: (ctx) => AlertDialog(
+                                    title: Text(
+                                      'Delete Chat',
+                                      style: GoogleFonts.inter(
+                                          fontWeight: FontWeight.w600),
+                                    ),
+                                    content: Text(
+                                      'Are you sure you want to delete this chat?',
+                                      style: GoogleFonts.inter(fontSize: 14),
+                                    ),
+                                    actions: [
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.pop(ctx, false),
+                                        child: Text(
+                                          'Cancel',
+                                          style: GoogleFonts.inter(
+                                              color: AppTheme.textSecondary),
+                                        ),
+                                      ),
+                                      TextButton(
+                                        onPressed: () =>
+                                            Navigator.pop(ctx, true),
+                                        child: Text(
+                                          'Delete',
+                                          style: GoogleFonts.inter(
+                                              color: Colors.red.shade600,
+                                              fontWeight: FontWeight.w600),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                );
+
+                                if (confirm == true) {
+                                  await ChatStorageService.deleteChat(
+                                      chat['id']);
+                                  // If user deleted the currently open chat,
+                                  // reset to a fresh session
+                                  if (chat['id'] == _currentChatId) {
+                                    setState(() {
+                                      _messages.clear();
+                                      _attachedFileName = null;
+                                      _sessionDocument = null;
+                                      _currentChatId = const Uuid().v4();
+                                    });
+                                  }
+                                  await _loadChats();
+                                }
+                              },
+                            ))
+                        .toList(),
+                  ),
+          ),
+          const Divider(height: 1),
+          ListTile(
+            leading: const Icon(Icons.add_circle_outline_rounded,
+                color: AppTheme.primary),
+            title: Text(
+              'New Chat',
+              style: GoogleFonts.inter(
+                fontSize: 14,
+                fontWeight: FontWeight.w500,
+                color: AppTheme.primary,
+              ),
+            ),
+            onTap: () {
+              Navigator.pop(context);
+              setState(() {
+                _messages.clear();
+                _attachedFileName = null;
+                _sessionDocument = null;
+                _currentChatId = const Uuid().v4();
+              });
+            },
+          ),
+        ],
+      ),
+    ),
+  );
+}
   // ── Build ────────────────────────────────────────────────────────────────
   @override
   Widget build(BuildContext context) {
@@ -607,45 +767,36 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _buildTypingIndicator() {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 12),
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(18),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.06),
-              blurRadius: 8,
-              offset: const Offset(0, 2),
-            ),
-          ],
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _dot(),
-            const SizedBox(width: 4),
-            _dot(),
-            const SizedBox(width: 4),
-            _dot(),
-          ],
-        ),
+  return Align(
+    alignment: Alignment.centerLeft,
+    child: Container(
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(18),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: 0.06),
+            blurRadius: 8,
+            offset: const Offset(0, 2),
+          ),
+        ],
       ),
-    );
-  }
-
-  Widget _dot() => Container(
-        width: 8,
-        height: 8,
-        decoration: BoxDecoration(
-          color: AppTheme.primary.withValues(alpha: 0.4),
-          shape: BoxShape.circle,
-        ),
-      );
-
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _AnimatedDot(delay: 0),
+          const SizedBox(width: 4),
+          _AnimatedDot(delay: 200),
+          const SizedBox(width: 4),
+          _AnimatedDot(delay: 400),
+        ],
+      ),
+    ),
+  );
+}
+  
   Widget _buildAttachmentPreview() {
     return Container(
       margin: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
@@ -809,6 +960,66 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _AnimatedDot extends StatefulWidget {
+  final int delay;
+  const _AnimatedDot({required this.delay});
+
+  @override
+  State<_AnimatedDot> createState() => _AnimatedDotState();
+}
+
+class _AnimatedDotState extends State<_AnimatedDot>
+    with SingleTickerProviderStateMixin {
+  late AnimationController _controller;
+  late Animation<double> _animation;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 600),
+    );
+
+    _animation = Tween<double>(begin: 0, end: -6).animate(
+      CurvedAnimation(parent: _controller, curve: Curves.easeInOut),
+    );
+
+    // Start with delay so each dot bounces one after another
+    Future.delayed(Duration(milliseconds: widget.delay), () {
+      if (mounted) {
+        _controller.repeat(reverse: true);
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: _animation,
+      builder: (context, child) {
+        return Transform.translate(
+          offset: Offset(0, _animation.value),
+          child: Container(
+            width: 8,
+            height: 8,
+            decoration: BoxDecoration(
+              color: AppTheme.primary.withValues(alpha: 0.4),
+              shape: BoxShape.circle,
+            ),
+          ),
+        );
+      },
     );
   }
 }
